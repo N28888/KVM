@@ -15,6 +15,7 @@ struct View {
     clip: Status,
     autostart: bool,
     reverse: bool,
+    service: bool,
     trusted: bool,
     /// The taskbar is light. macOS recolours the icon itself.
     light: bool,
@@ -44,6 +45,8 @@ pub fn create() {
             "pair" => crate::pair::show_code(),
             #[cfg(windows)]
             "pair" => crate::pair_again(),
+            #[cfg(windows)]
+            "service" => crate::toggle_service(),
             "reverse" => {
                 let on = {
                     let mut c = app().core.lock().unwrap();
@@ -92,7 +95,11 @@ fn view() -> View {
     let reverse = c.reverse_scroll;
     let (layouts, active) = (l.list.iter().map(|l| l.name.clone()).collect(), l.active);
     drop(c);
-    View { reverse, status, layouts, active, clip: clipboard::status(), autostart: platform::autostart(), trusted: platform::trusted(), light: platform::light_taskbar() }
+    #[cfg(windows)]
+    let service = crate::service::enabled();
+    #[cfg(not(windows))]
+    let service = false;
+    View { reverse, service, status, layouts, active, clip: clipboard::status(), autostart: platform::autostart(), trusted: platform::trusted(), light: platform::light_taskbar() }
 }
 
 pub fn update() {
@@ -131,6 +138,9 @@ pub fn update() {
             }
             m.append(&CheckMenuItem::with_id("reverse", "控制对方时反向滚动", true, v.reverse, None))?;
             m.append(&CheckMenuItem::with_id("autostart", "开机启动", true, v.autostart, None))?;
+            if cfg!(windows) {
+                m.append(&CheckMenuItem::with_id("service", "允许控制管理员窗口和锁屏", true, v.service, None))?;
+            }
             item("pair", if cfg!(windows) { "重新配对…" } else { "显示配对码…" })?;
             item("folder", "打开配置文件夹")?;
             line()?;

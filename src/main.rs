@@ -15,6 +15,8 @@ mod net;
 #[cfg_attr(windows, allow(dead_code, unused_imports))]
 mod pair;
 mod proto;
+#[cfg(windows)]
+mod service;
 mod tray;
 
 use crate::core::{Core, Fx};
@@ -239,13 +241,52 @@ pub fn pair_again() {
     }
     thread::spawn(|| {
         if pair::join() {
-            let started = std::env::current_exe().and_then(|e| Command::new(e).arg("--restart").spawn());
-            match started {
-                Ok(_) => quit(),
+            match std::env::current_exe() {
+                Ok(e) => restart(&e),
                 Err(e) => log!("restart: {e}"),
             }
         }
         OPEN.store(false, SeqCst);
+    });
+}
+
+/// Only returns if the new copy did not start.
+#[cfg(windows)]
+fn restart(exe: &std::path::Path) {
+    match Command::new(exe).arg("--restart").spawn() {
+        Ok(_) => quit(),
+        Err(e) => log!("restart: {e}"),
+    }
+}
+
+/// Windows: installs or removes the service that reaches administrator windows and the lock screen.
+#[cfg(windows)]
+pub fn toggle_service() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, SeqCst) {
+        return;
+    }
+    thread::spawn(|| {
+        let on = !service::enabled();
+        let warning = "开启后，可以用 Mac 的键鼠操作管理员窗口、UAC 提示和锁屏。\n\n注意：能控制你 Mac 的人，也就能在这台电脑上通过管理员确认。\n\nKVM 会安装一个系统服务，并改从 Program Files 运行。要继续吗？";
+        if !on || platform::ask(warning) {
+            match service::set_enabled(on) {
+                // The helper only listens to the installed copy, so continue as that one.
+                Ok(()) if on => {
+                    let exe = service::installed_exe();
+                    if platform::autostart() {
+                        if let Err(e) = platform::set_autostart_to(true, &exe) {
+                            log!("autostart: {e}");
+                        }
+                    }
+                    restart(&exe);
+                }
+                Err(Some(e)) => platform::alert(&format!("无法更改系统服务：{e}")),
+                _ => {}
+            }
+        }
+        refresh();
+        BUSY.store(false, SeqCst);
     });
 }
 
@@ -260,6 +301,12 @@ fn main() {
         Some("--editor") => return editor::run(),
         Some("--pair") => return pair::run_join(),
         Some("--code") => return pair::run_code(),
+        #[cfg(windows)]
+        Some("--service") => return service::run_service(),
+        #[cfg(windows)]
+        Some("--helper") => return service::run_helper(),
+        #[cfg(windows)]
+        Some(a @ ("--install-service" | "--remove-service")) => std::process::exit(service::change(a == "--install-service")),
         _ => {}
     }
     #[cfg(windows)]

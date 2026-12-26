@@ -35,7 +35,7 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
 static SPOT: Mutex<((i32, i32), (i32, i32))> = Mutex::new(((0, 0), (0, 0)));
 const PARK_SIZE: i32 = 24;
 
-fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.as_ref().encode_wide().chain([0]).collect()
 }
@@ -44,7 +44,7 @@ fn unwide(s: &[u16]) -> String {
     String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap())
 }
 
-fn last_error() -> String {
+pub fn last_error() -> String {
     std::io::Error::last_os_error().to_string()
 }
 
@@ -177,6 +177,9 @@ fn mouse_input(flags: u32, dx: i32, dy: i32, data: i32) {
 }
 
 fn send_input(i: INPUT) {
+    if crate::service::send(&i) {
+        return;
+    }
     if unsafe { SendInput(1, &i, size_of::<INPUT>() as i32) } == 0 {
         log!("Windows refused injected input (administrator window or lock screen?)");
     }
@@ -393,9 +396,12 @@ pub fn autostart() -> bool {
 }
 
 pub fn set_autostart(on: bool) -> Result<(), String> {
+    set_autostart_to(on, &std::env::current_exe().map_err(|e| e.to_string())?)
+}
+
+pub fn set_autostart_to(on: bool, exe: &Path) -> Result<(), String> {
     let (key, name) = (wide(RUN), wide("KVM"));
     let code = if on {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let v = wide(format!("\"{}\"", exe.display()));
         unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, v.as_ptr().cast(), v.len() as u32 * 2) }
     } else {
@@ -478,6 +484,10 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
 
 pub fn alert_blocking(text: &str) {
     unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("KVM").as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND) };
+}
+
+pub fn ask(text: &str) -> bool {
+    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("KVM").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES }
 }
 
 pub fn alert(text: &str) {
