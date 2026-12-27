@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -101,15 +101,35 @@ struct Hub {
     session: Mutex<Option<Session>>,
     /// Held while a message takes effect, so that links cannot overtake each other.
     turn: Mutex<()>,
+    /// This computer is asleep, or awake with its lid shut to check mail and the like.
+    paused: AtomicBool,
 }
 
-static HUB: Hub = Hub { leads: cfg!(windows), session: Mutex::new(None), turn: Mutex::new(()) };
+static HUB: Hub = Hub { leads: cfg!(windows), session: Mutex::new(None), turn: Mutex::new(()), paused: AtomicBool::new(false) };
 /// The address that worked last.
 static LAST: Mutex<Option<SocketAddr>> = Mutex::new(None);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 pub fn send(m: Msg) {
     HUB.send(m);
+}
+
+/// Lets go of the peer before this computer sleeps and refuses it until it wakes.
+pub fn pause(on: bool) {
+    crate::log!("{}", if on { "going to sleep" } else { "awake" });
+    if HUB.pause(on) {
+        dropped();
+    }
+    crate::refresh();
+}
+
+/// Closes the links of a session that is over. Returns whether there was one.
+fn end(old: Option<Session>) -> bool {
+    for l in old.iter().flat_map(|o| &o.links) {
+        close(&l.stream);
+        l.wake.notify_all();
+    }
+    old.is_some()
 }
 
 /// Does the input travel over the cable? None when not connected.
@@ -129,6 +149,17 @@ impl Hub {
         }
     }
 
+    /// Returns whether this ended a session.
+    fn pause(&self, on: bool) -> bool {
+        self.paused.store(on, SeqCst);
+        let _turn = self.turn.lock().unwrap();
+        on && end(self.session.lock().unwrap().take())
+    }
+
+    fn check_awake(&self) -> io::Result<()> {
+        if self.paused.load(SeqCst) { Err(io::Error::other("asleep")) } else { Ok(()) }
+    }
+
     fn current(&self) -> u64 {
         self.session.lock().unwrap().as_ref().map_or(0, |s| s.id)
     }
@@ -139,14 +170,10 @@ impl Hub {
         let link = Link { id: NEXT.fetch_add(1, SeqCst), wired, stream: stream.try_clone()?, wake: Arc::default(), announce: false };
         let lid = link.id;
         let mut g = self.session.lock().unwrap();
+        self.check_awake()?;
         if new {
             let out = Outbox { queue: VecDeque::new(), first: 1, sent: 0, ever: 0 };
-            let old = g.replace(Session { id, links: vec![link], active: lid, out, got: 0 });
-            for l in old.iter().flat_map(|o| &o.links) {
-                close(&l.stream);
-                l.wake.notify_all();
-            }
-            return Ok((lid, old.is_some()));
+            return Ok((lid, end(g.replace(Session { id, links: vec![link], active: lid, out, got: 0 }))));
         }
         let Some(s) = g.as_mut().filter(|s| s.id == id && s.links.len() < MAX_LINKS) else {
             return Err(io::Error::other("the session is gone"));
@@ -286,6 +313,8 @@ fn input_link(mut tx: Sender, mut rx: Receiver, over_usb: bool) -> io::Result<()
     /// One at a time, so that two links cannot both start a session.
     static JOIN: Mutex<()> = Mutex::new(());
     let joining = JOIN.lock().unwrap();
+    // Before any hello, or the peer would take us for connected.
+    HUB.check_awake()?;
     let mut ask = (0, false, over_usb);
     if Os::HERE == Os::Win {
         let now = HUB.current();
@@ -313,6 +342,10 @@ fn input_link(mut tx: Sender, mut rx: Receiver, over_usb: bool) -> io::Result<()
     }
     if new {
         crate::peer_joined(displays, layouts);
+        // Fell asleep in between.
+        if HUB.current() != id {
+            dropped();
+        }
     }
     drop(joining);
     crate::log!("link up, {}", if wired { "USB" } else { "network" });
@@ -460,7 +493,7 @@ mod tests {
     }
 
     fn hub(leads: bool) -> &'static Hub {
-        Box::leak(Box::new(Hub { leads, session: Mutex::new(None), turn: Mutex::new(()) }))
+        Box::leak(Box::new(Hub { leads, session: Mutex::new(None), turn: Mutex::new(()), paused: AtomicBool::new(false) }))
     }
 
     #[test]
@@ -474,6 +507,24 @@ mod tests {
         assert_eq!(crx.recv::<Frame>().unwrap(), (0, 0, Msg::Ping));
         assert!(w.join().unwrap().is_err());
         assert!((3..6).contains(&t.elapsed().as_secs()), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn sleep_drops_the_peer_at_once_and_keeps_it_out() {
+        let ((_, _tx, mut there), here) = {
+            let (s, c) = link([1; 32], [1; 32], Channel::Input);
+            (s.unwrap(), c.unwrap().2)
+        };
+        let h = hub(false);
+        h.add(1, true, false, &here.stream).unwrap();
+        let t = Instant::now();
+        assert!(h.pause(true));
+        assert!(there.recv::<Frame>().is_err() && t.elapsed() < Duration::from_secs(1));
+        assert!(h.current() == 0 && h.check_awake().is_err());
+        assert!(h.add(2, true, false, &here.stream).is_err());
+        assert!(!h.pause(true) && !h.pause(false));
+        h.add(3, true, false, &here.stream).unwrap();
+        assert_eq!(h.current(), 3);
     }
 
     /// A link that swallows everything after `limit` bytes from the client, then closes: like a

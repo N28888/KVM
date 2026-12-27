@@ -563,6 +563,13 @@ pub fn run(ready: impl FnOnce() + Send + 'static) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     unsafe { CGDisplayRegisterReconfigurationCallback(on_reconfigure, std::ptr::null_mut()) };
+    // The system waits for the first one to return. The second one stays away while the lid is shut.
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    for (name, on) in unsafe { [(NSWorkspaceWillSleepNotification, true), (NSWorkspaceDidWakeNotification, false)] } {
+        let f = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| crate::net::pause(on));
+        // Observed until the process ends.
+        std::mem::forget(unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &f) });
+    }
     run_on_main(ready);
     app.run();
 }

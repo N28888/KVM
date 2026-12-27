@@ -18,6 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::RegisterSuspendResumeNotification;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::*;
@@ -455,6 +456,8 @@ pub fn claim(_: u16) -> Result<Option<TcpListener>, String> {
             return Err(last_error());
         }
         MAIN.store(h, SeqCst);
+        // Laptops with Modern Standby only tell those who ask.
+        RegisterSuspendResumeNotification(h, DEVICE_NOTIFY_WINDOW_HANDLE);
     }
     Ok(None)
 }
@@ -476,6 +479,14 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 // The taskbar may have switched between light and dark.
                 crate::refresh();
                 DefWindowProcW(h, m, w, l)
+            }
+            WM_POWERBROADCAST => {
+                match w as u32 {
+                    PBT_APMSUSPEND => crate::net::pause(true),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => crate::net::pause(false),
+                    _ => {}
+                }
+                1
             }
             _ => DefWindowProcW(h, m, w, l),
         }
