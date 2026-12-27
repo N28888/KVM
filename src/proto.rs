@@ -8,13 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const TAG: usize = 16;
 pub const MAX_PLAIN: usize = 65535 - TAG;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub enum Msg {
-    Hello { os: Os, displays: Vec<Display>, layouts: LayoutSet },
+    /// `new` starts `session`; otherwise this is one more link for it.
+    Hello { os: Os, displays: Vec<Display>, layouts: LayoutSet, session: u64, new: bool, wired: bool },
     Displays(Vec<Display>),
     Layouts(LayoutSet),
     Identify,
@@ -29,7 +30,12 @@ pub enum Msg {
     Scroll { dx: f32, dy: f32 },
     Key { hid: u16, down: bool, repeat: bool },
     Ping,
+    /// Input goes over this link from now on.
+    Use,
 }
+
+/// Input channel: message number (0 = none), last number received, message.
+pub type Frame = (u64, u64, Msg);
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ClipKind {

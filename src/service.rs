@@ -100,8 +100,13 @@ pub fn enabled() -> bool {
 
 /// Asks for administrator rights and installs or removes the service. Err(None) if the user declined.
 pub fn set_enabled(on: bool) -> Result<(), Option<String>> {
+    elevated(if on { "--install-service" } else { "--remove-service" })
+}
+
+/// Runs this program as administrator. Err(None) if the user declined or has seen the error.
+pub fn elevated(arg: &str) -> Result<(), Option<String>> {
     let exe = std::env::current_exe().map_err(|e| Some(e.to_string()))?;
-    let (verb, file, arg) = (wide("runas"), wide(exe), wide(if on { "--install-service" } else { "--remove-service" }));
+    let (verb, file, arg) = (wide("runas"), wide(exe), wide(arg));
     unsafe {
         let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
         i.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;

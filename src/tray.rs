@@ -16,6 +16,8 @@ struct View {
     autostart: bool,
     reverse: bool,
     service: bool,
+    /// A USB cable is plugged in that could be used after a driver change.
+    usb: bool,
     trusted: bool,
     /// The taskbar is light. macOS recolours the icon itself.
     light: bool,
@@ -47,6 +49,8 @@ pub fn create() {
             "pair" => crate::pair_again(),
             #[cfg(windows)]
             "service" => crate::toggle_service(),
+            #[cfg(windows)]
+            "usb" => crate::enable_usb(),
             "reverse" => {
                 let on = {
                     let mut c = app().core.lock().unwrap();
@@ -90,16 +94,16 @@ fn view() -> View {
     } else if !l.active().linked() {
         "两台电脑的屏幕没有相接，请重新排列".into()
     } else {
-        format!("已连接 {other}")
+        format!("已连接 {other}{}", if crate::net::wired() == Some(true) { "（USB 线）" } else { "" })
     };
     let reverse = c.reverse_scroll;
     let (layouts, active) = (l.list.iter().map(|l| l.name.clone()).collect(), l.active);
     drop(c);
     #[cfg(windows)]
-    let service = crate::service::enabled();
+    let (service, usb) = (crate::service::enabled(), crate::usb::needs_driver());
     #[cfg(not(windows))]
-    let service = false;
-    View { reverse, service, status, layouts, active, clip: clipboard::status(), autostart: platform::autostart(), trusted: platform::trusted(), light: platform::light_taskbar() }
+    let (service, usb) = (false, false);
+    View { reverse, service, usb, status, layouts, active, clip: clipboard::status(), autostart: platform::autostart(), trusted: platform::trusted(), light: platform::light_taskbar() }
 }
 
 pub fn update() {
@@ -120,6 +124,9 @@ pub fn update() {
             label(&v.status)?;
             if !v.trusted {
                 item("trust", "需要辅助功能权限，点此授权…")?;
+            }
+            if v.usb {
+                item("usb", "检测到 USB 线，点此启用有线连接…")?;
             }
             line()?;
             for (i, name) in v.layouts.iter().enumerate() {

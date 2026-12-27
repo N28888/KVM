@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Two computers, one keyboard and mouse. See README.md.
+#[cfg(any(windows, test))]
+mod cable;
 mod clipboard;
 mod config;
 mod core;
@@ -18,6 +20,8 @@ mod proto;
 #[cfg(windows)]
 mod service;
 mod tray;
+#[cfg(windows)]
+mod usb;
 
 use crate::core::{Core, Fx};
 use layout::{Display, LayoutSet, Os, Rect};
@@ -290,6 +294,35 @@ pub fn toggle_service() {
     });
 }
 
+/// Windows: gives the Mac on the USB cable the driver that KVM can use.
+#[cfg(windows)]
+pub fn enable_usb() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, SeqCst) {
+        return;
+    }
+    thread::spawn(|| {
+        let about = "启用后，插着 USB 线时键鼠和剪贴板走有线，拔掉后自动换回无线。\n\nKVM 会把这个 USB 设备（你的 Mac）的驱动换成 Windows 自带的 WinUSB，不影响其他设备。要继续吗？";
+        if platform::ask(about) {
+            match service::elevated("--usb-driver") {
+                Ok(()) => {
+                    // The driver change resets the port, and some Macs only come back after replugging.
+                    let begin = Instant::now();
+                    while usb::addr().is_none() && begin.elapsed() < Duration::from_secs(15) {
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    if usb::addr().is_none() {
+                        platform::alert("驱动已装好。请拔下 USB 线，等 5 秒再插回去。");
+                    }
+                }
+                Err(Some(e)) => platform::alert(&format!("无法安装 USB 驱动：{e}")),
+                Err(None) => {}
+            }
+        }
+        BUSY.store(false, SeqCst);
+    });
+}
+
 pub fn quit() {
     let fx = app().core.lock().unwrap().disconnect();
     run_fx(fx);
@@ -307,6 +340,8 @@ fn main() {
         Some("--helper") => return service::run_helper(),
         #[cfg(windows)]
         Some(a @ ("--install-service" | "--remove-service")) => std::process::exit(service::change(a == "--install-service")),
+        #[cfg(windows)]
+        Some("--usb-driver") => std::process::exit(usb::install_driver()),
         _ => {}
     }
     #[cfg(windows)]

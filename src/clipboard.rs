@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
@@ -54,6 +54,9 @@ static STATUS: Mutex<Status> = Mutex::new(Status::Idle);
 static OFFERED: AtomicU64 = AtomicU64::new(0);
 /// The peer offer we still want, 0 for none.
 static WANTED: AtomicU64 = AtomicU64::new(0);
+/// The peer's latest offer. As long as it is WANTED, a new connection fetches it again.
+static OFFER: Mutex<Option<(u64, ClipKind, u64)>> = Mutex::new(None);
+static SENDING: AtomicBool = AtomicBool::new(false);
 /// Received file sets still on disk; only the last two are kept.
 static KEPT: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 /// Names the cache folders of one run.
@@ -85,10 +88,25 @@ pub fn changed() {
     job(Job::Changed);
 }
 
+/// The session is over; so is any transfer.
 pub fn detach() {
     if let Some((_, s)) = LINK.lock().unwrap().take() {
         close(&s);
     }
+    WANTED.store(0, SeqCst);
+    if status() != Status::Idle {
+        set_status(Status::Idle);
+    }
+}
+
+/// Makes the next connection choose its way again, unless a transfer is running.
+#[cfg(windows)]
+pub fn relink() -> bool {
+    let idle = !SENDING.load(SeqCst) && !matches!(status(), Status::Receiving { .. });
+    if let Some((_, s)) = LINK.lock().unwrap().as_ref().filter(|_| idle) {
+        close(s);
+    }
+    idle
 }
 
 pub fn accept() {
@@ -267,7 +285,9 @@ fn safe_name(n: &str) -> Option<String> {
 fn writer(rx: mpsc::Receiver<Out>, mut tx: Sender, live: impl Fn(u64) -> bool) -> io::Result<()> {
     let mut later = std::collections::VecDeque::new();
     loop {
+        SENDING.store(false, SeqCst);
         let Some(o) = later.pop_front().or_else(|| rx.recv().ok()) else { return Ok(()) };
+        SENDING.store(!matches!(o, Out::Msg(_)), SeqCst);
         let mut stopped = false;
         // Control messages overtake a running stream; a cancelled stream ends between chunks.
         let mut go_on = |tx: &mut Sender, id: u64, later: &mut std::collections::VecDeque<Out>| -> io::Result<bool> {
@@ -431,23 +451,24 @@ pub fn session(tx: Sender, mut rx: Receiver) -> io::Result<()> {
         }
         close(&peer);
     });
-    let r = receive(&mut rx);
-    WANTED.store(0, SeqCst);
-    if status() != Status::Idle {
-        set_status(Status::Idle);
-    }
-    r
+    receive(&mut rx)
 }
 
 fn receive(rx: &mut Receiver) -> io::Result<()> {
     let limit = crate::app().cfg.auto_file_mb << 20;
-    let mut incoming: Option<Incoming> = None;
+    let fresh = |id, kind, size| Incoming::new(id, kind, size, cache_dir().join(FOLDER.fetch_add(1, SeqCst).to_string()));
+    // Cut off in the middle by a link change: start that transfer over.
+    let mut incoming = OFFER.lock().unwrap().filter(|o| o.0 == WANTED.load(SeqCst)).map(|(id, kind, size)| fresh(id, kind, size));
+    if let Some(i) = incoming.as_ref().filter(|_| !matches!(status(), Status::Waiting { .. })) {
+        send(Out::Msg(Bulk::Pull { id: i.id }));
+    }
     let mut shown = Instant::now();
     loop {
         match rx.recv::<Bulk>()? {
             Bulk::Hi => {}
             Bulk::Offer { id, kind, size } => {
-                incoming = Some(Incoming::new(id, kind, size, cache_dir().join(FOLDER.fetch_add(1, SeqCst).to_string())));
+                incoming = Some(fresh(id, kind, size));
+                *OFFER.lock().unwrap() = Some((id, kind, size));
                 WANTED.store(id, SeqCst);
                 if kind == ClipKind::Files && platform::free_space(&cache_dir()) < size.saturating_add(SPARE) {
                     WANTED.store(0, SeqCst);
