@@ -29,6 +29,7 @@ enum Out {
 
 enum Job {
     Changed,
+    Clear(u64),
     Serve(u64),
     Set(u64, Payload),
 }
@@ -199,6 +200,15 @@ fn work(j: Job, seen: &mut i64) -> Result<(), String> {
                 _ => 0,
             };
             offer((id, kind, size));
+        }
+        Job::Clear(id) => {
+            // Pasting nothing beats pasting the older copy by mistake. A copy made here since then
+            // stays, and so does one that the peer has not asked for: both were made at once.
+            if platform::clip_seq() == *seen && WANTED.load(SeqCst) == id && UNHEARD.lock().unwrap().is_none() {
+                let r = clip(|c| c.clear());
+                *seen = platform::clip_seq();
+                r?;
+            }
         }
         Job::Serve(id) => {
             UNHEARD.lock().unwrap().take_if(|o| o.0 == id);
@@ -510,6 +520,7 @@ fn receive(rx: &mut Receiver) -> io::Result<()> {
                 incoming = Some(fresh(id, kind, size));
                 *OFFER.lock().unwrap() = Some((id, kind, size));
                 WANTED.store(id, SeqCst);
+                job(Job::Clear(id));
                 if kind == ClipKind::Files && platform::free_space(&cache_dir()) < size.saturating_add(SPARE) {
                     WANTED.store(0, SeqCst);
                     set_status(Status::Failed("磁盘空间不足，无法接收文件".into()));
@@ -522,6 +533,7 @@ fn receive(rx: &mut Receiver) -> io::Result<()> {
             }
             Bulk::Pull { id } => job(Job::Serve(id)),
             Bulk::Cancel { id } => {
+                UNHEARD.lock().unwrap().take_if(|o| o.0 == id);
                 let _ = OFFERED.compare_exchange(id, id + 1, SeqCst, SeqCst);
             }
             Bulk::End { id, ok } => {
@@ -651,6 +663,32 @@ mod tests {
         detach();
         assert!(offers(&connect()).is_empty());
         detach();
+    }
+
+    /// Uses the real clipboard and the shared state, so it runs alone:
+    /// cargo test old_copy_goes -- --ignored
+    #[test]
+    #[ignore]
+    fn old_copy_goes_as_soon_as_a_new_one_is_announced() {
+        let text = || clip(|c| c.get_text()).ok();
+        let copy = |t: &str| clip(|c| c.set_text(t)).unwrap();
+        copy("old");
+        let mut seen = platform::clip_seq();
+        WANTED.store(5, SeqCst);
+        work(Job::Clear(4), &mut seen).unwrap();
+        assert_eq!(text().as_deref(), Some("old"), "an outdated offer");
+        offer((1, ClipKind::Text, 0));
+        work(Job::Clear(5), &mut seen).unwrap();
+        assert_eq!(text().as_deref(), Some("old"), "both copied at once");
+        UNHEARD.lock().unwrap().take();
+        work(Job::Clear(5), &mut seen).unwrap();
+        assert_eq!(text(), None);
+        work(Job::Set(5, Payload::Text("new".into())), &mut seen).unwrap();
+        assert_eq!(text().as_deref(), Some("new"));
+        WANTED.store(6, SeqCst);
+        copy("newer, made here");
+        work(Job::Clear(6), &mut seen).unwrap();
+        assert_eq!(text().as_deref(), Some("newer, made here"));
     }
 
     #[test]

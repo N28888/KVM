@@ -43,7 +43,7 @@ pub fn default_shortcuts() -> Vec<u16> {
     shortcut_keys().chars().filter_map(crate::keymap::letter).collect()
 }
 fn limit() -> u64 {
-    200
+    2048
 }
 
 fn hex_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
@@ -87,12 +87,17 @@ pub fn load() -> Result<Config, String> {
         create(&path)?;
     }
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let c: Config = toml::from_str(&text).map_err(|e| format!("{} 有错误：\n{e}", path.display()))?;
+    let mut c: Config = toml::from_str(&text).map_err(|e| format!("{} 有错误：\n{e}", path.display()))?;
     if !(c.speed > 0.0 && c.speed <= 20.0 && c.push >= 0.0) {
         return Err("config.toml：speed 要大于 0 且不超过 20，push 不能是负数".into());
     }
     if c.shortcut_keys.chars().any(|k| crate::keymap::letter(k).is_none()) {
         return Err("config.toml：shortcut_keys 只能包含大写字母 A-Z".into());
+    }
+    // Up to 0.3.2 every file got this default written into it. Choosing exactly 200 is not possible.
+    if c.auto_file_mb == 200 {
+        c.auto_file_mb = limit();
+        save(&c)?;
     }
     Ok(c)
 }
@@ -200,5 +205,9 @@ fn toggling_keeps_everything_else() {
     let c = load().unwrap();
     assert!(c.reverse_scroll && c.key == [15; 32] && c.mac_host == "a-b.local" && c.port == 5000);
     assert!(c.push == 12.5 && c.speed == 2.0 && c.auto_file_mb == 7 && c.shortcut_keys == shortcut_keys());
+    // The old default moves up, in the file too.
+    save(&Config { auto_file_mb: 200, ..c }).unwrap();
+    assert_eq!(load().unwrap().auto_file_mb, limit());
+    assert!(fs::read_to_string(d.join("config.toml")).unwrap().contains("auto_file_mb = 2048"));
     let _ = fs::remove_dir_all(d);
 }
