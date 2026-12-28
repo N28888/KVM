@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_TEXT: usize = 1 << 20;
 const MAX_PNG: usize = 50 << 20;
@@ -56,6 +56,8 @@ static OFFERED: AtomicU64 = AtomicU64::new(0);
 static WANTED: AtomicU64 = AtomicU64::new(0);
 /// The peer's latest offer. As long as it is WANTED, a new connection fetches it again.
 static OFFER: Mutex<Option<(u64, ClipKind, u64)>> = Mutex::new(None);
+/// Our latest offer until the peer asks for it. A new connection repeats it.
+static UNHEARD: Mutex<Option<(u64, ClipKind, u64)>> = Mutex::new(None);
 static SENDING: AtomicBool = AtomicBool::new(false);
 /// Received file sets still on disk; only the last two are kept.
 static KEPT: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
@@ -77,6 +79,24 @@ fn send(m: Out) {
     }
 }
 
+fn offer(o: (u64, ClipKind, u64)) {
+    // Held while sending, so that an older offer cannot follow a newer one.
+    let mut u = UNHEARD.lock().unwrap();
+    *u = Some(o);
+    send(Out::Msg(Bulk::Offer { id: o.0, kind: o.1, size: o.2 }));
+}
+
+/// Switches to a new connection of the same session.
+fn attach(out: mpsc::Sender<Out>, stream: TcpStream) {
+    if let Some((_, old)) = LINK.lock().unwrap().replace((out, stream)) {
+        close(&old);
+    }
+    let u = UNHEARD.lock().unwrap();
+    if let Some((id, kind, size)) = *u {
+        send(Out::Msg(Bulk::Offer { id, kind, size }));
+    }
+}
+
 fn job(j: Job) {
     if let Some(w) = &*WORKER.lock().unwrap() {
         let _ = w.send(j);
@@ -94,6 +114,9 @@ pub fn detach() {
         close(&s);
     }
     WANTED.store(0, SeqCst);
+    // The peer may restart and count from 1 again.
+    *OFFER.lock().unwrap() = None;
+    *UNHEARD.lock().unwrap() = None;
     if status() != Status::Idle {
         set_status(Status::Idle);
     }
@@ -141,8 +164,20 @@ pub fn start() {
     });
 }
 
+/// Other programs look at a new copy at the same moment and hold the clipboard meanwhile.
+fn clip<T>(mut f: impl FnMut(&mut Clipboard) -> Result<T, arboard::Error>) -> Result<T, String> {
+    let mut c = Clipboard::new().map_err(|e| e.to_string())?;
+    let mut tries = 0;
+    loop {
+        match f(&mut c) {
+            Err(arboard::Error::ClipboardOccupied) if tries < 20 => tries += 1,
+            r => return r.map_err(|e| e.to_string()),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn work(j: Job, seen: &mut i64) -> Result<(), String> {
-    let err = |e: arboard::Error| e.to_string();
     match j {
         Job::Changed => {
             let seq = platform::clip_seq();
@@ -154,28 +189,30 @@ fn work(j: Job, seen: &mut i64) -> Result<(), String> {
             cancel();
             // Newer content here makes older streams pointless, even if this copy is not shared.
             let id = OFFERED.fetch_add(1, SeqCst) + 1;
+            *UNHEARD.lock().unwrap() = None;
             let Some(kind) = platform::clip_kind() else { return Ok(()) };
             let size = match kind {
                 ClipKind::Files => {
-                    let files = Clipboard::new().and_then(|mut c| c.get().file_list()).map_err(err)?;
+                    let files = clip(|c| c.get().file_list())?;
                     manifest(&files).map_err(|e| e.to_string())?.iter().map(|e| e.size).sum()
                 }
                 _ => 0,
             };
-            send(Out::Msg(Bulk::Offer { id, kind, size }));
+            offer((id, kind, size));
         }
         Job::Serve(id) => {
+            UNHEARD.lock().unwrap().take_if(|o| o.0 == id);
             let end = Out::Msg(Bulk::End { id, ok: false });
             if id != OFFERED.load(SeqCst) || platform::clip_seq() != *seen {
                 send(end);
                 return Ok(());
             }
             let out = match platform::clip_kind() {
-                Some(ClipKind::Files) => Clipboard::new().and_then(|mut c| c.get().file_list()).map(|f| Out::Files(id, f)).map_err(err),
-                Some(ClipKind::Text) => Clipboard::new().and_then(|mut c| c.get_text()).map_err(err).and_then(|t| {
+                Some(ClipKind::Files) => clip(|c| c.get().file_list()).map(|f| Out::Files(id, f)),
+                Some(ClipKind::Text) => clip(|c| c.get_text()).and_then(|t| {
                     if t.len() > MAX_TEXT { Err("text too long".into()) } else { Ok(Out::Bytes(id, t.into_bytes())) }
                 }),
-                Some(ClipKind::Image) => Clipboard::new().and_then(|mut c| c.get_image()).map_err(err).and_then(|i| encode(&i)).map(|p| Out::Bytes(id, p)),
+                Some(ClipKind::Image) => clip(|c| c.get_image()).and_then(|i| encode(&i)).map(|p| Out::Bytes(id, p)),
                 None => Err("nothing to share".into()),
             };
             match out {
@@ -191,13 +228,16 @@ fn work(j: Job, seen: &mut i64) -> Result<(), String> {
             if platform::clip_seq() != *seen || WANTED.compare_exchange(id, 0, SeqCst, SeqCst).is_err() {
                 return Ok(());
             }
-            let mut c = Clipboard::new().map_err(err)?;
+            // The older copy here is about to go.
+            *UNHEARD.lock().unwrap() = None;
             let r = match p {
-                Payload::Text(t) => c.set_text(if cfg!(windows) { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t.replace("\r\n", "\n") }).map_err(err),
-                Payload::Png(b) => decode(&b).and_then(|i| c.set_image(i).map_err(err)),
-                Payload::Files(f) => c.set().file_list(&f).map_err(err),
+                Payload::Text(t) => {
+                    let t = if cfg!(windows) { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t.replace("\r\n", "\n") };
+                    clip(|c| c.set_text(&t))
+                }
+                Payload::Png(b) => decode(&b).and_then(|i| clip(|c| c.set_image(ImageData { width: i.width, height: i.height, bytes: (&*i.bytes).into() }))),
+                Payload::Files(f) => clip(|c| c.set().file_list(&f)),
             };
-            drop(c);
             *seen = platform::clip_seq();
             set_status(r.clone().map_or_else(Status::Failed, |_| Status::Idle));
             r?;
@@ -441,9 +481,7 @@ impl Incoming {
 pub fn session(tx: Sender, mut rx: Receiver) -> io::Result<()> {
     let (out, queue) = mpsc::channel();
     let stream = rx.stream.try_clone()?;
-    if let Some((_, old)) = LINK.lock().unwrap().replace((out, stream)) {
-        close(&old);
-    }
+    attach(out, stream);
     let peer = tx.stream.try_clone()?;
     thread::spawn(move || {
         if let Err(e) = writer(queue, tx, |id| id == OFFERED.load(SeqCst)) {
@@ -466,6 +504,8 @@ fn receive(rx: &mut Receiver) -> io::Result<()> {
     loop {
         match rx.recv::<Bulk>()? {
             Bulk::Hi => {}
+            // Repeated after a reconnect. If it is still wanted, it was asked for again above.
+            Bulk::Offer { id, .. } if OFFER.lock().unwrap().is_some_and(|o| o.0 == id) => {}
             Bulk::Offer { id, kind, size } => {
                 incoming = Some(fresh(id, kind, size));
                 *OFFER.lock().unwrap() = Some((id, kind, size));
@@ -585,6 +625,32 @@ mod tests {
         assert_eq!(fs::read(tops[0].join("中文.txt")).unwrap(), "你好".as_bytes());
         assert_eq!(fs::read(tops[0].join("空目录/big.bin")).unwrap(), big);
         assert!(tops[0].join("empty").exists() && !tops[0].join("link").exists());
+    }
+
+    /// The only test that touches the shared state.
+    #[test]
+    fn a_copy_made_while_reconnecting_is_offered_again() {
+        let connect = || {
+            let (s, _) = link([4; 32], [4; 32], Channel::Bulk);
+            let (q, r) = mpsc::channel();
+            attach(q, s.unwrap().2.stream);
+            r
+        };
+        let offers = |r: &mpsc::Receiver<Out>| r.try_iter().map(|o| if let Out::Msg(Bulk::Offer { id, .. }) = o { id } else { 0 }).collect::<Vec<_>>();
+        drop(connect());
+        offer((7, ClipKind::Text, 0));
+        offer((8, ClipKind::Text, 0));
+        let r = connect();
+        assert_eq!(offers(&r), [8]);
+        // The peer asked for it: nothing left to repeat. (The answer is that it is outdated.)
+        work(Job::Serve(8), &mut 0).unwrap();
+        assert_eq!(offers(&r), [0]);
+        assert!(offers(&connect()).is_empty());
+        // Never carried over into another session.
+        offer((9, ClipKind::Text, 0));
+        detach();
+        assert!(offers(&connect()).is_empty());
+        detach();
     }
 
     #[test]

@@ -159,6 +159,8 @@ fn socket() -> tcp::Socket<'static> {
     let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; BUFFER]), tcp::SocketBuffer::new(vec![0; BUFFER]));
     s.set_nagle_enabled(false);
     s.set_timeout(Some(smoltcp::time::Duration::from_secs(5)));
+    // Without this the timeout also ends connections that merely have nothing to say.
+    s.set_keep_alive(Some(smoltcp::time::Duration::from_secs(2)));
     s
 }
 
@@ -374,6 +376,9 @@ mod tests {
         let mut set = SocketSet::new(vec![]);
         let hs = [0; 2].map(|_| {
             let mut s = socket();
+            // A real Mac neither gives up on a quiet connection nor keeps it busy.
+            s.set_timeout(None);
+            s.set_keep_alive(None);
             s.listen(47800).unwrap();
             set.add(s)
         });
@@ -407,8 +412,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn carries_connections_and_drops_them_with_the_cable() {
+    /// A bridge to that Mac, and a way to open connections over it.
+    fn bridge() -> (mpsc::Sender<Ev>, thread::JoinHandle<io::Result<()>>, impl Fn() -> TcpStream) {
         let (ev, events) = mpsc::channel();
         let (wire, blocks) = mpsc::channel();
         let (reach, reached) = mpsc::channel();
@@ -425,12 +430,30 @@ mod tests {
         });
         assert!(reached.recv_timeout(Duration::from_secs(5)).unwrap());
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let open = || {
+        let e = ev.clone();
+        let open = move || {
             let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-            ev.send(Ev::New(l.accept().unwrap().0)).unwrap();
+            e.send(Ev::New(l.accept().unwrap().0)).unwrap();
             c
         };
+        (ev, bridge, open)
+    }
+
+    #[test]
+    fn a_quiet_connection_stays_up() {
+        let (_ev, _bridge, open) = bridge();
+        let (mut c, mut back) = (open(), [0; 2]);
+        for wait in [0, 7] {
+            thread::sleep(Duration::from_secs(wait));
+            c.write_all(b"hi").unwrap();
+            c.read_exact(&mut back).unwrap();
+        }
+    }
+
+    #[test]
+    fn carries_connections_and_drops_them_with_the_cable() {
+        let (ev, bridge, open) = bridge();
         // The second connection never reads its echo; the first must not care.
         let (mut a, mut b) = (open(), open());
         let mut stuck = b.try_clone().unwrap();
